@@ -28,7 +28,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ssoty.fix import _backup_node, ensure_backup_dir, make_backup_dir_name  # noqa: F401
+from ssoty.fix import _backup_node, ensure_backup_dir
+from ssoty.models import ENTRYPOINTS
 
 # Plan action kinds (classified at apply time against the live filesystem).
 SKIP_UNCHANGED = "skip_unchanged"  # dst already symlinks to intended source
@@ -165,7 +166,8 @@ def _glob_source(src: Path, pattern: str) -> list[Path]:
     if pattern:  # directory source
         if not src.is_dir():
             return []
-        return sorted(p for p in src.glob(pattern) if p.is_file())
+        # An entrypoint (CLAUDE.md ...) kept beside the rules belongs to one harness; it is not a rule.
+        return sorted(p for p in src.glob(pattern) if p.is_file() and p.name not in ENTRYPOINTS)
     # file source
     return [src] if src.is_file() else []
 

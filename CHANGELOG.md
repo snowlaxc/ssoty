@@ -49,6 +49,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/); versioning: [SemVer](ht
   own entrypoint file (`AGENTS.md` ...) with a link to another harness's source.
 - Promoting a harness-private rule to `common/` left the old private copy to go stale; it is now a
   link to the common one. Re-running `adopt` no longer demotes a common rule only one harness uses.
+- `sync` linked entrypoints (`CLAUDE.md` ...) found in a source dir into every harness as rules.
 - `adopt` crashed, leaving a broken link, when the canonical copy was itself a symlink.
 - Rules that are not valid UTF-8 were corrupted by `add` and could be merged as identical by `adopt`.
 - Commands that write now treat a relative root (`.`) like its absolute path.

@@ -342,3 +342,31 @@ def test_a_real_rule_dir_that_another_harness_links_to_gets_no_private_rules(roo
     write(root / "ssoty.json", json.dumps({"harnesses": sources}))
     new = write(tmp_path / "q.md", "q")
     assert main(["add", str(new), str(root), "--harness", "claude-code", "--apply"]) == 2
+
+
+def test_sync_never_distributes_entrypoints_as_rules(root: Path):
+    src = write(root / "dot" / "a.md", "a")
+    write(root / "dot" / "CLAUDE.md", "claude entry")
+    _link(root / ".claude" / "CLAUDE.md", root / "dot" / "CLAUDE.md")
+    for target in (CLAUDE, CODEX):
+        _link(root / target / "a.md", src)
+    _chain(root)
+    assert names(root / CLAUDE) == names(root / CODEX) == {"a.md"}
+    assert (root / ".claude" / "CLAUDE.md").read_text(encoding="utf-8") == "claude entry"
+
+
+def test_add_harness_refuses_a_home_dir_another_harness_reads(root: Path, tmp_path: Path):
+    write(root / CLAUDE / "a.md", "a")
+    codex = {"target": str(CODEX), "sources": [{"dir": ".ssoty/claude-code"}]}
+    write(root / "ssoty.json", json.dumps({"harnesses": {"codex": codex}}))
+    new = write(tmp_path / "p.md", "p")
+    assert main(["add", str(new), str(root), "--harness", "claude-code", "--apply"]) == 2
+
+
+def test_add_harness_accepts_a_rule_dir_linked_to_an_external_home(root: Path, tmp_path: Path):
+    home = tmp_path / "external"
+    write(home / "claude-code" / "a.md", "a")
+    (root / CLAUDE).rmdir()
+    _link(root / CLAUDE, home / "claude-code")
+    run("--home", home, "add", write(tmp_path / "p.md", "p"), root, "--harness", "claude-code", "--apply")
+    assert (root / CLAUDE / "p.md").is_file()

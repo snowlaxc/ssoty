@@ -741,17 +741,21 @@ def _harness_dir(
     if own:
         return own[0], f"next: ssoty sync   (preview) then --apply  — links the new rule into {harness}"
 
+    canonical = (home if home is not None else _default_canonical(root, home)) / harness
     target = entry.get("target") if isinstance(entry, dict) else None
     if source is not None:
         rule_dir = _expand(root, source.rel)
+        if os.path.realpath(rule_dir) == os.path.realpath(canonical):
+            return canonical, f"the rule now lives directly in {harness}'s rule dir; no sync needed"
         if _is_linked_dir(root, source.rel) or (isinstance(target, str) and _expand(base, target) == rule_dir):
             return rule_dir, f"the rule now lives directly in {harness}'s rule dir; no sync needed"
-    canonical = home if home is not None else _default_canonical(root, home)
+    if os.path.realpath(canonical) in shared:
+        raise AddError(f"another harness also reads {canonical}; use --common instead")
     if manifest:
         step = f"next: add this dir as a source of {harness} in the manifest, then ssoty sync --apply"
     else:
         step = f"next: ssoty init --apply, then ssoty sync --apply  — links the new rule into {harness}"
-    return canonical / harness, step
+    return canonical, step
 
 
 def _display(path: Path, root: Path) -> str:
