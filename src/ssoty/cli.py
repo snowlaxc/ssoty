@@ -25,27 +25,29 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ssoty import __version__, config
-from ssoty.adopt import (
+from ssoty.add import (
     PLACE_COMMON,
     PLACE_HARNESS,
     AddError,
     add_choices,
     add_needs_force,
-    adopt_needs_force,
     apply_add_plan,
-    apply_adopt_plan,
     build_add_plan,
-    build_adopt_plan,
     render_add_apply,
     render_add_preview,
+)
+from ssoty.adopt import (
+    adopt_needs_force,
+    apply_adopt_plan,
+    build_adopt_plan,
     render_adopt_apply,
     render_adopt_preview,
 )
+from ssoty.backup import ensure_backup_dir
 from ssoty.checks import CheckContext, run_checks
 from ssoty.diff import diff_pair
 from ssoty.fix import (
     apply_remediations,
-    ensure_backup_dir,
     plan_remediations,
     render_apply_text,
     render_plan_text,

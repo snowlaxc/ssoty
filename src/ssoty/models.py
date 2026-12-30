@@ -44,6 +44,14 @@ def normalize_content(text: str) -> str:
     return "\n".join(line.rstrip() for line in text.splitlines()).strip("\n")
 
 
+def read_for_compare(path: Path) -> str:
+    """File text for comparison. Undecodable bytes stay distinct instead of all becoming U+FFFD."""
+    try:
+        return path.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return ""
+
+
 class Severity(str, Enum):
     """Review severity labels (see team review conventions)."""
 

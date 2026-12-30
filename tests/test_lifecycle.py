@@ -246,21 +246,21 @@ def test_sync_backs_up_a_directory_found_at_a_link_target(root: Path):
 
 
 def test_two_runs_in_the_same_second_keep_separate_backups(root: Path, monkeypatch: pytest.MonkeyPatch):
-    import ssoty.fix as fix
+    import ssoty.backup as backup
 
-    monkeypatch.setattr(fix, "make_backup_dir_name", lambda now=None: "20260101T000000Z")
-    first, second = fix.ensure_backup_dir(root), fix.ensure_backup_dir(root)
+    monkeypatch.setattr(backup, "make_backup_dir_name", lambda now=None: "20260101T000000Z")
+    first, second = backup.ensure_backup_dir(root), backup.ensure_backup_dir(root)
     assert first != second
     assert first.is_dir() and second.is_dir()
 
 
 def test_backups_of_same_named_files_outside_root_do_not_collide(root: Path, tmp_path: Path):
-    from ssoty.fix import _backup_node
+    from ssoty.backup import backup_node
 
     one = write(tmp_path / "ext" / "common" / "x.md", "one")
     two = write(tmp_path / "ext" / "codex" / "x.md", "two")
     backup = tmp_path / "backup"
-    kept = [_backup_node(p, root, backup).read_text(encoding="utf-8") for p in (one, two)]
+    kept = [backup_node(p, root, backup).read_text(encoding="utf-8") for p in (one, two)]
     assert kept == ["one", "two"]
 
 

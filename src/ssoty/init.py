@@ -219,7 +219,7 @@ def build_init_manifest(root: Path, surfaces: dict[str, HarnessSurface], home: P
         if dir_source is not None:
             entry = _dir_entry(name, dir_source, source_dir, inferred, uses_common)
             # A private link must not land in a dir that belongs to, or is read by, someone else.
-            private = not (_is_linked_dir(root, dir_source.rel) or _rule_dir_is_shared(root, name, surfaces))
+            private = not (is_linked_dir(root, dir_source.rel) or _rule_dir_is_shared(root, name, surfaces))
             if private and own_dir is not None and (home_is_common or own_dir.is_dir()):
                 own = {"dir": _to_manifest_path(root, str(own_dir)), "pattern": dir_source.pattern}
                 entry["sources"] = [own, *entry.get("sources", [])]  # first source wins in sync
@@ -264,7 +264,7 @@ def _rule_dir_is_shared(root: Path, harness: str, surfaces: dict[str, HarnessSur
     return any(h != harness and d == dirs.get(harness) for h, d in dirs.items())
 
 
-def _is_linked_dir(root: Path, rel: str) -> bool:
+def is_linked_dir(root: Path, rel: str) -> bool:
     """True if ``root/rel`` is reached through a symlink below ``root``."""
     return os.path.realpath(root / rel) != os.path.join(os.path.realpath(root), rel)
 

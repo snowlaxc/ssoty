@@ -25,10 +25,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ssoty.fix import _backup_node, ensure_backup_dir
+from ssoty.backup import BackupManager
 from ssoty.models import ENTRYPOINTS
 
 # Plan action kinds (classified at apply time against the live filesystem).
@@ -116,7 +117,7 @@ def load_manifest(path: Path) -> dict:
     return data
 
 
-def _expand(base: Path, rel: str) -> Path:
+def expand_path(base: Path, rel: str) -> Path:
     """Expand ``~`` then resolve ``rel`` against ``base`` (the manifest's own directory).
 
     ``~`` expands via :func:`os.path.expanduser`; env vars are left unchanged. A relative
@@ -148,10 +149,10 @@ def _resolve_sources(base: Path, raw_sources: list, where: str) -> list[tuple[Pa
             pattern = entry.get("pattern", DEFAULT_PATTERN)
             if not isinstance(pattern, str):
                 raise ManifestError(f"{where}: 'pattern' must be a string")
-            out.append((_expand(base, str(entry["dir"])), pattern))
+            out.append((expand_path(base, str(entry["dir"])), pattern))
         elif "file" in entry or "source" in entry:
             key = "file" if "file" in entry else "source"
-            out.append((_expand(base, str(entry[key])), ""))  # "" pattern => single file
+            out.append((expand_path(base, str(entry[key])), ""))  # "" pattern => single file
         else:
             raise ManifestError(f"{where}: source needs a 'dir' or 'file' key, got {entry!r}")
     return out
@@ -201,8 +202,8 @@ def build_plan(root: Path, manifest: dict, manifest_dir: Path, method: str = ONL
         target_raw = spec.get("target")
         if not isinstance(target_raw, str) or not target_raw:
             raise ManifestError(f"harness {name!r}: missing 'target' string")
-        target = _expand(manifest_dir, target_raw)
-        _require_under_root(target, root_abs, name)
+        target = expand_path(manifest_dir, target_raw)
+        require_under_root(target, root_abs, name)
 
         own_sources = _resolve_sources(manifest_dir, spec.get("sources", []), f"harness {name!r}")
         use_common = bool(spec.get("common", False))
@@ -225,8 +226,8 @@ def build_plan(root: Path, manifest: dict, manifest_dir: Path, method: str = ONL
                     continue  # first source wins on basename collision (deterministic)
                 seen.add(sf.name)
                 link_target = target / sf.name
-                _require_under_root(link_target, root_abs, name)
-                _require_realpath_under_root(link_target, root_abs, name)
+                require_under_root(link_target, root_abs, name)
+                require_realpath_under_root(link_target, root_abs, name)
                 links.append(PlannedLink(name, sf.resolve(), link_target, dir_target=True))
         else:
             # File target: exactly one link expected.
@@ -235,7 +236,7 @@ def build_plan(root: Path, manifest: dict, manifest_dir: Path, method: str = ONL
                     f"harness {name!r}: file target {target_raw!r} has {len(resolved_files)} sources; expected 1"
                 )
             if resolved_files:
-                _require_realpath_under_root(target, root_abs, name)
+                require_realpath_under_root(target, root_abs, name)
                 links.append(PlannedLink(name, resolved_files[0].resolve(), target, dir_target=False))
 
     return SyncPlan(links=links, dir_targets=dir_targets, method=method)
@@ -253,7 +254,7 @@ def _is_dir_target(target: Path, effective_sources: list[tuple[Path, str]]) -> b
     return any(pattern for _src, pattern in effective_sources)
 
 
-def _require_under_root(path: Path, root_abs: Path, harness: str) -> None:
+def require_under_root(path: Path, root_abs: Path, harness: str) -> None:
     """Reject any target path that escapes ``root`` (``..`` / absolute outside)."""
     try:
         Path(path).relative_to(root_abs)
@@ -263,9 +264,9 @@ def _require_under_root(path: Path, root_abs: Path, harness: str) -> None:
         ) from exc
 
 
-def _require_realpath_under_root(path: Path, root: Path, harness: str) -> None:
+def require_realpath_under_root(path: Path, root: Path, harness: str) -> None:
     """Reject a target whose nearest EXISTING ancestor resolves (realpath, following
-    symlinked components) outside ``root``. The lexical :func:`_require_under_root` cannot
+    symlinked components) outside ``root``. The lexical :func:`require_under_root` cannot
     see a pre-existing symlink in a parent component pointing outside root; this realpath
     re-check at apply time closes that escape before any mutation."""
     root_real = os.path.realpath(root)
@@ -287,7 +288,7 @@ def _require_realpath_under_root(path: Path, root: Path, harness: str) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _same_link(dst: Path, intended: Path) -> bool:
+def same_link(dst: Path, intended: Path) -> bool:
     """True if ``dst`` already is, or resolves to, the intended source.
 
     Comparing real paths recognizes an equivalent relative link. It also covers a ``dst`` that
@@ -299,7 +300,7 @@ def _same_link(dst: Path, intended: Path) -> bool:
 def classify(link: PlannedLink) -> str:
     """Classify one planned link against the live filesystem (re-stat = idempotence/TOCTOU)."""
     dst = link.target
-    if _same_link(dst, link.source):
+    if same_link(dst, link.source):
         return SKIP_UNCHANGED
     if dst.is_symlink():  # symlink pointing elsewhere
         return BACKUP_RELINK
@@ -308,33 +309,7 @@ def classify(link: PlannedLink) -> str:
     return NEW_LINK
 
 
-class _BackupManager:
-    """Create the timestamped backup dir lazily — only when a node is actually backed up.
-
-    A plan whose only work is NEW_LINK entries (nothing pre-existing to preserve) writes
-    zero backups, so no backup dir should appear (mirrors install.sh "No backups created").
-    The dir is materialized on the first :meth:`backup` call and reused thereafter.
-    """
-
-    def __init__(self, root: Path):
-        self._root = root
-        self._dir: Path | None = None
-
-    @property
-    def dir(self) -> Path | None:
-        return self._dir
-
-    @property
-    def root(self) -> Path:
-        return self._root
-
-    def backup(self, node: Path) -> None:
-        if self._dir is None:
-            self._dir = ensure_backup_dir(self._root)
-        _backup_node(node, self._root, self._dir)
-
-
-def _apply_link(link: PlannedLink, backups: _BackupManager) -> LinkResult:
+def _apply_link(link: PlannedLink, backups: BackupManager) -> LinkResult:
     """Classify -> (backup) -> mutate, never the reverse. Returns the result line."""
     action = classify(link)
     dst, src = link.target, link.source
@@ -351,8 +326,6 @@ def _apply_link(link: PlannedLink, backups: _BackupManager) -> LinkResult:
     if action == BACKUP_REAL:
         backups.backup(dst)
         if dst.is_dir() and not dst.is_symlink():
-            import shutil
-
             shutil.rmtree(dst)
         else:
             dst.unlink()
@@ -423,7 +396,7 @@ def apply_plan(plan: SyncPlan, root: Path) -> tuple[list[LinkResult], Path | Non
     backing up (e.g. an all-new-links plan), so the caller can render accordingly and no
     empty backup dir is left behind.
     """
-    backups = _BackupManager(root)
+    backups = BackupManager(root)
     results: list[LinkResult] = []
     for link in plan.links:
         results.append(_apply_link(link, backups))
