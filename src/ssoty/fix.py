@@ -22,6 +22,7 @@ import os
 import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import count
 from pathlib import Path
 
 from ssoty.ignore import SsotyIgnore
@@ -30,6 +31,9 @@ from ssoty.models import AuditResult
 # Remediation action kinds.
 REMOVE_BROKEN_SYMLINK = "remove_broken_symlink"
 APPEND_IGNORE = "append_ignore"
+
+# Backup subdirectory for nodes that live outside the audited root.
+_OUTSIDE_ROOT_DIR = "_outside-root"
 
 _IGNORE_HEADER = (
     "# .ssotyignore — rule docs that are intentionally NOT shared across harnesses.\n"
@@ -114,9 +118,9 @@ def _backup_node(src: Path, root: Path, backup_dir: Path) -> Path:
     try:
         rel = src.relative_to(root)
     except ValueError:
-        # src is outside root (should not happen for in-tree findings); fall back
-        # to the basename so the backup is still written somewhere under backup_dir.
-        rel = Path(src.name)
+        # src is outside root (e.g. an external canonical home). Keep its full path:
+        # two same-named files must not collide, or the second would go unsaved.
+        rel = Path(_OUTSIDE_ROOT_DIR, *Path(os.path.abspath(src)).parts[1:])
     dst = backup_dir / rel
     dst.parent.mkdir(parents=True, exist_ok=True)
     # Idempotent within one backup run: backing the SAME node up twice (e.g. a
@@ -131,6 +135,8 @@ def _backup_node(src: Path, root: Path, backup_dir: Path) -> Path:
         # copystat-on-a-dangling-symlink is not portable across Python/OS (it
         # silently skipped the backup on Linux + Python 3.10/3.11).
         os.symlink(os.readlink(src), dst)
+    elif src.is_dir():
+        shutil.copytree(src, dst, symlinks=True)
     else:
         shutil.copy2(src, dst)
     return dst
@@ -183,11 +189,26 @@ def _apply_append(rem: Remediation, root: Path, backup_dir: Path) -> ApplyResult
 
 
 def ensure_backup_dir(root: Path, stamp: str | None = None) -> Path:
-    """Create and return ``<root>/.ssoty-backup/<stamp>/`` (mkdir parents)."""
-    stamp = stamp or make_backup_dir_name()
-    backup_dir = root / ".ssoty-backup" / stamp
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    return backup_dir
+    """Create and return ``<root>/.ssoty-backup/<stamp>/`` (mkdir parents).
+
+    Without an explicit ``stamp`` the directory is always NEW: ``_backup_node`` skips paths
+    already saved, so sharing a directory between two runs would lose the second backup.
+    """
+    base = root / ".ssoty-backup"
+    if stamp:
+        backup_dir = base / stamp
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        return backup_dir
+    base.mkdir(parents=True, exist_ok=True)
+    name = make_backup_dir_name()
+    for n in count(1):
+        backup_dir = base / (name if n == 1 else f"{name}-{n}")
+        try:
+            backup_dir.mkdir()
+        except FileExistsError:
+            continue
+        return backup_dir
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def render_plan_text(plan: list[Remediation]) -> str:

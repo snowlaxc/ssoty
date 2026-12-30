@@ -217,7 +217,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             ".clinerules, .windsurf, .continue, copilot-instructions.md)."
         )
         return 0
-    manifest = build_init_manifest(root, surfaces)
+    manifest = build_init_manifest(root, surfaces, home=args.home)
     text = render_manifest(manifest)
     mpath = root / "ssoty.json"
 
@@ -312,7 +312,7 @@ def cmd_add(args: argparse.Namespace) -> int:
 
     # No placement chosen -> PREVIEW the candidate placements and require the user to pick.
     if not args.common and not args.harness:
-        print(redactor(add_choices(root, surfaces, args.manifest)))
+        print(redactor(add_choices(root, surfaces, args.manifest, home=args.home)))
         return 0
 
     placement = PLACE_COMMON if args.common else PLACE_HARNESS
@@ -324,6 +324,7 @@ def cmd_add(args: argparse.Namespace) -> int:
             args.harness,
             surfaces,
             manifest_explicit=args.manifest,
+            home=args.home,
         )
     except (AddError, ManifestError) as exc:
         print(f"ssoty add: {redactor(str(exc))}", file=sys.stderr)

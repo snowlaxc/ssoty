@@ -23,12 +23,14 @@ from ssoty.adopt import (
     DIVERGENT,
     ENTRYPOINT,
     HARNESS_SPECIFIC,
+    LINKED_ELSEWHERE,
     AdoptPlan,
     ProposedRule,
     adopt_needs_force,
     apply_adopt_plan,
     render_adopt_apply,
 )
+from ssoty.resolver import accepts_rule
 
 try:
     from textual.app import App, ComposeResult
@@ -58,12 +60,19 @@ def _kind_badge(kind: str) -> str:
         DIVERGENT: "[DIVERGENT]",
         ALREADY_SHARED: "[ALREADY]",
         ENTRYPOINT: "[ENTRYPOINT]",
+        LINKED_ELSEWHERE: "[LINKED]",
     }.get(kind, f"[{kind}]")
 
 
 def _rule_harnesses(rule: ProposedRule) -> list[str]:
     """Deterministic, de-duplicated harness names contributing to a rule."""
     return sorted({v.harness for v in rule.variants})
+
+
+def assignable_harnesses(plan: AdoptPlan, rule: ProposedRule) -> tuple[str, ...]:
+    """Scanned harnesses this rule can be assigned to: those holding a copy or able to load one."""
+    have = set(_rule_harnesses(rule))
+    return tuple(h for h in plan.scanned_harnesses if h in have or accepts_rule(h, rule.name))
 
 
 def _representative_path_for_common(rule: ProposedRule) -> Path:
@@ -134,7 +143,6 @@ def build_modified_rules(plan: AdoptPlan, overrides: dict[str, object]) -> tuple
                                       precise subset distribution is left to the manifest).
       * ``[]`` (empty)             -> keep the engine's classification.
     """
-    valid = set(plan.scanned_harnesses)
     out: list[ProposedRule] = []
     for rule in plan.rules:
         override = overrides.get(rule.name)
@@ -145,9 +153,10 @@ def build_modified_rules(plan: AdoptPlan, overrides: dict[str, object]) -> tuple
             out.append(_as_common(rule))
             continue
         if isinstance(override, list):
+            valid = assignable_harnesses(plan, rule)
             # Accept ONLY actually-scanned harness names. This defends the public API against an
             # override that injects a path separator or ".." into canonical_rel (the TUI already
-            # constrains picks to scanned_harnesses; a hand-built overrides dict would not).
+            # constrains picks the same way; a hand-built overrides dict would not).
             harnesses = [h for h in override if isinstance(h, str) and h in valid]
             if not harnesses:
                 out.append(rule)  # nothing valid selected -> keep engine's
@@ -315,6 +324,10 @@ if _TEXTUAL_AVAILABLE:
                 self._chooser_message = "Already shared (single inode) — no action needed."
                 area.mount(Static(self._chooser_message))
                 return
+            if rule.kind == LINKED_ELSEWHERE:
+                self._chooser_message = "Already linked to your own canonical source — left in place."
+                area.mount(Static(self._chooser_message))
+                return
             if rule.kind == ENTRYPOINT:
                 self._chooser_message = "Entrypoint — left in place by design."
                 area.mount(Static(self._chooser_message))
@@ -332,10 +345,10 @@ if _TEXTUAL_AVAILABLE:
                     harness_overrides = {v.harness for v in rule.variants}
 
             options = [Selection("→ common/ (all harnesses)", _OVERRIDE_COMMON, common_selected)]
-            # Offer EVERY scanned harness as a target — not only the ones this rule already
+            # Offer every scanned harness that can load the rule — not only the ones this rule already
             # has a copy in — so a codex-only rule can be assigned to claude-code too. Harnesses
             # the rule already lives in are pre-checked; the rest are selectable but unchecked.
-            for h in self._plan.scanned_harnesses:
+            for h in assignable_harnesses(self._plan, rule):
                 options.append(Selection(f"→ {h}/", h, h in harness_overrides))
             # Seed the previous-selection snapshot so the FIRST toggle diffs against the
             # initial (seeded-from-engine) state, not an empty set.

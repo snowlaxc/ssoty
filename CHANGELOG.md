@@ -25,9 +25,29 @@ Format: [Keep a Changelog](https://keepachangelog.com/); versioning: [SemVer](ht
   `common/<name>` copy; selecting one yields `<harness>/<name>`.
 
 ### Changed
+- **`ssoty init` now feeds each harness from its private `<home>/<harness>/` dir** as well as from
+  `common/`, so `sync` distributes harness-only rules and a rule assigned to a harness that had no
+  copy actually reaches it.
+- `ssoty adopt` leaves a rule in place when a copy already links to your own source outside the
+  canonical home (a dotfiles or rules repo), instead of splitting it off from that source.
+- `ssoty add` writes to the harness's private canonical source from the manifest, falls back to the
+  canonical home when there is no manifest, and rejects a rule the harness would never load
+  (e.g. a `.md` file for Cursor, which only loads `*.mdc`).
 - `ssoty.adopt`: `AdoptPlan` gains a `scanned_harnesses` field; canonical-dir resolution drops
   the scan-root containment constraint (the configurable-home model) while `add` keeps its
   root-contained dest check.
+
+### Fixed
+- **`ssoty init` could pick one harness's private rules as the common source** when they
+  outnumbered the shared ones; `sync` then linked them into every harness. A dir linked from two or
+  more harnesses now always wins, and unclear evidence falls back to the placeholder.
+- `ssoty init` ignored the canonical home when no rule was shared yet.
+- Promoting a harness-private rule to `common/` left the old private copy behind.
+- `ssoty add --apply` replaced a differing symlink without `--force`.
+- `ssoty sync --apply` crashed partway when a real directory sat at a link target.
+- Two `--apply` runs within the same second shared a backup dir, so the second run's backups were
+  silently skipped. Same-named files outside the root could collide the same way.
+- `ssoty adopt . --canonical-dir <relative>` was refused as a symlink escape.
 
 ### Security
 - adopt **refuses** a canonical dir containing `..` segments and a canonical **home that is a

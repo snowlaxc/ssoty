@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from ssoty.models import ALWAYS_ON, CONDITIONAL, ENTRYPOINTS, SKILL_GATED, HarnessSurface, RuleDoc
@@ -22,6 +23,7 @@ class Source:
     rel: str  # path relative to root; file or directory
     load_basis: str
     pattern: str = "*.md"  # used only when rel is a directory
+    rule_dir: bool = False  # the harness loads a DIRECTORY of rules here, so rules can be linked in
 
 
 @dataclass(frozen=True)
@@ -34,7 +36,7 @@ class HarnessSpec:
 CLAUDE_CODE_SPEC = HarnessSpec(
     harness="claude-code",
     sources=(
-        Source(".claude/rules", ALWAYS_ON),
+        Source(".claude/rules", ALWAYS_ON, rule_dir=True),
         Source(".claude/CLAUDE.md", ALWAYS_ON),
     ),
 )
@@ -42,7 +44,7 @@ CODEX_SPEC = HarnessSpec(
     harness="codex",
     sources=(
         Source(".codex/AGENTS.md", ALWAYS_ON),
-        Source(".codex/skills/global-agent-rules/references", SKILL_GATED),
+        Source(".codex/skills/global-agent-rules/references", SKILL_GATED, rule_dir=True),
     ),
 )
 # Cursor: project-level. .mdc rules carry an `alwaysApply` frontmatter flag that
@@ -50,7 +52,7 @@ CODEX_SPEC = HarnessSpec(
 CURSOR_SPEC = HarnessSpec(
     harness="cursor",
     sources=(
-        Source(".cursor/rules", CONDITIONAL, "*.mdc"),
+        Source(".cursor/rules", CONDITIONAL, "*.mdc", rule_dir=True),
         Source(".cursorrules", ALWAYS_ON),  # legacy single file, always applied
     ),
 )
@@ -75,7 +77,7 @@ GEMINI_SPEC = HarnessSpec(
 CLINE_SPEC = HarnessSpec(
     harness="cline",
     sources=(
-        Source(".clinerules", ALWAYS_ON, "*.md"),  # directory form: all rule files
+        Source(".clinerules", ALWAYS_ON, "*.md", rule_dir=True),  # directory form: all rule files
         Source(".clinerules", ALWAYS_ON),  # legacy single-file form
         Source("AGENTS.md", ALWAYS_ON),
     ),
@@ -86,7 +88,7 @@ CLINE_SPEC = HarnessSpec(
 WINDSURF_SPEC = HarnessSpec(
     harness="windsurf",
     sources=(
-        Source(".windsurf/rules", CONDITIONAL, "*.md"),
+        Source(".windsurf/rules", CONDITIONAL, "*.md", rule_dir=True),
         Source(".windsurfrules", ALWAYS_ON),  # legacy single file, always applied
     ),
 )
@@ -95,7 +97,7 @@ WINDSURF_SPEC = HarnessSpec(
 # treated as conditional at the surface level.
 CONTINUE_SPEC = HarnessSpec(
     harness="continue",
-    sources=(Source(".continue/rules", CONDITIONAL, "*.md"),),
+    sources=(Source(".continue/rules", CONDITIONAL, "*.md", rule_dir=True),),
 )
 DEFAULT_SPECS: tuple[HarnessSpec, ...] = (
     CLAUDE_CODE_SPEC,
@@ -107,6 +109,20 @@ DEFAULT_SPECS: tuple[HarnessSpec, ...] = (
     WINDSURF_SPEC,
     CONTINUE_SPEC,
 )
+
+
+def rule_dir_source(harness: str) -> Source | None:
+    """The directory a harness loads rules from, or None if it only reads fixed files."""
+    for spec in DEFAULT_SPECS:
+        if spec.harness == harness:
+            return next((s for s in spec.sources if s.rule_dir), None)
+    return None
+
+
+def accepts_rule(harness: str, name: str) -> bool:
+    """True if ``harness`` would load a file called ``name`` from its rule directory."""
+    source = rule_dir_source(harness)
+    return source is not None and fnmatchcase(name, source.pattern)
 
 
 def _read(path: Path) -> str:

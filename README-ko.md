@@ -206,7 +206,7 @@ ssoty adopt --apply               # canonical home(기본 ~/.ssoty)으로 룰 �
 ssoty --home ~/my-rules adopt --apply        # 커스텀 canonical home 사용(+ 영속 저장)
 ssoty adopt --apply --no-symlink-originals   # 이동/복사만; 원본은 실제 파일로 유지
 ssoty adopt --canonical-dir my-rules --apply # 일회성 정규 루트 오버라이드 (영속되지 않음)
-ssoty adopt --apply && ssoty init && ssoty sync   # 전체 라이프사이클
+ssoty adopt --apply && ssoty init --apply && ssoty sync --apply   # 전체 라이프사이클
 ```
 
 #### Canonical home (`~/.ssoty/`)
@@ -230,8 +230,9 @@ ssoty adopt --apply && ssoty init && ssoty sync   # 전체 라이프사이클
 
 `adopt`는 감사자의 `content_divergence` 체크와 **완전히 동일한 내용-동일성 그룹화**를 재사용한다 —
 각 이름을 `(realpath, 정규화된 내용)`으로 버킷팅하므로 이미 심볼릭 링크된 SSOT는 한 버킷으로 합쳐진다.
-이름마다 네 가지 결과: **COMMON_CANDIDATE**(≥2 하네스에서 동일 → `common/`), **HARNESS_SPECIFIC**
-(한 하네스 → `<harness>/`), **ALREADY_SHARED**(이미 단일 inode → 이동 없음), **DIVERGENT**(같은 이름,
+이름마다 다섯 가지 결과: **COMMON_CANDIDATE**(≥2 하네스에서 동일 → `common/`), **HARNESS_SPECIFIC**
+(한 하네스 → `<harness>/`), **ALREADY_SHARED**(이미 단일 inode → 이동 없음),
+**LINKED_ELSEWHERE**(dotfiles 저장소처럼 home 밖의 자체 소스에 이미 링크됨 → 그대로 둠), **DIVERGENT**(같은 이름,
 *다른* 내용). 발산 룰은 **플래그만 하고 절대 자동 병합하지 않는다**: 모든 변형을 백업하고 원본은
 그대로 두며, 변형별 짧은 내용 지문을 출력해 사용자가 의도적으로 충돌을 해소하게 한다 — `adopt`는
 발산 집합에서 단일 `common/<name>`을 절대 쓰지 않는다. 하네스별 **엔트리포인트**
@@ -248,14 +249,14 @@ idempotent(재실행 시 이미 링크된 원본과 동일 내용 쓰기를 건�
 ```bash
 ssoty add my-new-rule.md                         # 선택 없음 -> 후보 배치 출력, 추측하지 않음
 ssoty add my-new-rule.md --common --apply        # 정규 common/에 기록 (모든 하네스로 sync)
-ssoty add my-new-rule.md --harness codex --apply # 한 하네스의 자체 소스에 기록
+ssoty add my-new-rule.md --harness codex --apply # 한 하네스의 전용 정규 소스에 기록
 ssoty add my-new-rule.md --common --apply && ssoty sync   # 그 후 배포
 ```
 
 `add`는 정규 `common` 디렉터리와 하네스별 타깃을 `ssoty.json` manifest에서 읽는다(manifest가 아직 없으면
-`agent-rules/common` 플레이스홀더로 폴백). `--common`과 `--harness`는 **상호 배타적**이며, 둘 다 없으면
+정규 home이 있을 때는 home, 없으면 `agent-rules/common` 플레이스홀더로 폴백). `--common`과 `--harness`는 **상호 배타적**이며, 둘 다 없으면
 `add`는 가능한 배치를 미리 보여주고 **추측을 거부**한다. 동일 안전 계약: **기본 preview**, `--apply`로 기록,
-덮어쓸 때 백업 우선, 내용이 다르면 `--force` 필요, idempotent(동일 내용은 건너뜀), 목적지는 항상 루트 하위로
+덮어쓸 때 백업 우선, 내용이 다르면 `--force` 필요, idempotent(동일 내용은 건너뜀), 목적지는 항상 루트 또는 정규 home 하위로
 검증. 정확히 **파일 하나**만 쓰고 다음 명령(`ssoty sync`)을 출력한다 — 암묵적 체이닝 없음, 사용자가 제어를 유지.
 
 > **라이프사이클:** `adopt` → `init` → `add` → `sync` → `audit`. `adopt`가 정규 소스를 만들고,

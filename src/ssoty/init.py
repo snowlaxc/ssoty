@@ -32,8 +32,8 @@ import os
 from collections import Counter
 from pathlib import Path
 
-from ssoty.models import HarnessSurface
-from ssoty.resolver import DEFAULT_SPECS, HarnessSpec, Source
+from ssoty.models import ENTRYPOINTS, HarnessSurface
+from ssoty.resolver import DEFAULT_SPECS, HarnessSpec, Source, rule_dir_source
 
 # Placeholder canonical source used when no symlink lets us infer the real one. Kept in
 # sync with examples/ssoty.json so the scaffold reads familiarly. build_plan ignores the
@@ -90,76 +90,69 @@ def _classify_docs(root: Path, spec: HarnessSpec, surface: HarnessSurface) -> tu
     return dir_source, file_sources
 
 
-def infer_common_source(root: Path, surfaces: dict[str, HarnessSurface]) -> tuple[str | None, set[str]]:
+def _under(path: str, parent: str) -> bool:
+    return path == parent or path.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def _unique_best(scores: dict[str, tuple[int, int]]) -> str | None:
+    """The single highest-scoring key, or None when empty or tied (never guess)."""
+    if not scores:
+        return None
+    top = max(scores.values())
+    leaders = [key for key, score in scores.items() if score == top]
+    return leaders[0] if len(leaders) == 1 else None
+
+
+def _pick_common_dir(links: dict[str, Counter[str]], home: str | None) -> str | None:
+    """Choose the common dir from ``{linked dir: Counter(harness -> links)}``, or None if unclear.
+
+    A dir linked from two or more harnesses is what "common" means, so it always beats a dir
+    only one harness links into, however many private rules that one holds. With a single
+    linking harness the majority dir wins. The ssoty ``home`` has a fixed layout, so evidence
+    pointing anywhere inside it resolves to ``home/common``.
+    """
+    scores = {d: (len(by), sum(by.values())) for d, by in links.items()}
+    shared = {d: score for d, score in scores.items() if score[0] >= 2}
+    one_harness = len({h for by in links.values() for h in by}) == 1
+    best = _unique_best(shared or (scores if one_harness else {}))
+    if home is None:
+        return best
+    if best is None:
+        total = sum(n for _, n in scores.values())
+        in_home = sum(n for d, (_, n) in scores.items() if _under(d, home))
+        return os.path.join(home, "common") if in_home * 2 > total else None
+    return os.path.join(home, "common") if _under(best, home) else best
+
+
+def infer_common_source(
+    root: Path, surfaces: dict[str, HarnessSurface], home: Path | None = None
+) -> tuple[str | None, set[str]]:
     """Infer the canonical common-source dir from already-resolved symlink targets (read-only).
 
-    Returns ``(manifest_dir_string_or_None, harnesses_that_link_into_it)``.
-
-    Algorithm (deterministic, stdlib only; reuses the ``is_symlink``/``symlink_target`` the
-    resolver already populated — no extra disk walk):
-
-    1. For every non-broken symlinked doc, take ``os.path.realpath(doc.path)`` and record its
-       PARENT dir as a candidate canonical dir, tracking the owning harness.
-    2. No usable symlinks -> ``(None, set())`` (caller emits the PLACEHOLDER manifest).
-    3. All parent dirs identical -> that dir is canonical.
-    4. Parents differ -> the MODAL (majority) parent dir, NOT ``commonpath`` (a few outlier
-       links must not pull the source up to a broad ancestor). Ties break lexicographically.
-       If the chosen dir is ``/`` / ``~`` / the sync root (too broad) -> ``(None, ...)`` (PLACEHOLDER).
-    5. A harness is in the returned set iff at least one of its non-broken symlinked docs
-       resolves under the chosen dir.
-
-    Determinism: the parent tally is order-independent and ties break on the smallest parent;
-    broken symlinks are excluded (they cannot anchor a canonical source and would mis-point sync).
+    Returns ``(manifest_dir_string_or_None, harnesses_fed_by_it)``; None means "not clear, emit
+    the PLACEHOLDER manifest". Only live symlinked rule docs count: broken links cannot anchor a
+    source, and entrypoints (``CLAUDE.md`` ...) are per-harness by design. See
+    :func:`_pick_common_dir` for the choice. A dir that is, or is not below, the root / ``$HOME``
+    floor is rejected as too broad, unless it is the trusted ssoty ``home``.
     """
-    realpaths: list[str] = []
-    parents = Counter()  # parent dir -> count (for the all-identical fast path)
-    by_harness: dict[str, list[str]] = {}
+    links: dict[str, Counter[str]] = {}
     for harness, surface in surfaces.items():
         for doc in surface.docs:
-            if not (doc.is_symlink and not doc.broken):
-                continue
-            real = os.path.realpath(doc.path)
-            realpaths.append(real)
-            parents[os.path.dirname(real)] += 1
-            by_harness.setdefault(harness, []).append(real)
+            if doc.is_symlink and not doc.broken and doc.name not in ENTRYPOINTS:
+                parent = os.path.dirname(os.path.realpath(doc.path))
+                links.setdefault(parent, Counter())[harness] += 1
 
-    if not realpaths:
+    home_real = os.path.realpath(home) if home is not None else None
+    chosen = _pick_common_dir(links, home_real)
+    if chosen is None:
         return None, set()
+    if home_real is not None and _under(chosen, home_real):
+        return _to_manifest_path(root, chosen), set(surfaces)
 
-    home = os.path.realpath(os.path.expanduser("~"))
-    root_real = os.path.realpath(root)
-    floors = {"/", "", home, root_real}
-
-    if len(parents) == 1:
-        chosen = next(iter(parents))
-    else:
-        # MODAL-PARENT (majority) selection, NOT commonpath. A few outlier symlinks
-        # (e.g. one harness-specific rule linked from agent-rules/claude) must not pull
-        # the inferred source up to a broad ancestor (agent-rules/) that would then sweep
-        # harness-private and repo-meta files into every harness. The dominant parent dir
-        # is the canonical common source; only common/* is shared across harnesses, while
-        # claude/*, codex/* stay harness-private. Ties break on the lexicographically
-        # smallest parent for determinism.
-        top = max(parents.values())
-        leaders = [p for p, c in parents.items() if c == top]
-        if len(leaders) > 1:
-            # No clear majority (tie) -> do NOT guess a canonical dir (and never climb to a
-            # broad ancestor that would sweep harness-private rules in). Degrade to PLACEHOLDER
-            # so the user fills it in deliberately.
-            return None, set()
-        chosen = leaders[0]
-
-    # Reject a too-broad source (== or above the sync root / HOME / "/"): it would sweep in
-    # unrelated files. A dir strictly BELOW root or HOME (the normal canonical case) is kept.
-    below_a_floor = chosen.startswith(home + os.sep) or chosen.startswith(root_real + os.sep)
-    if chosen in floors or not below_a_floor:
+    floors = (os.path.realpath(os.path.expanduser("~")), os.path.realpath(root))
+    if chosen in floors or not any(_under(chosen, floor) for floor in floors):
         return None, set()
-
-    uses_common: set[str] = set()
-    chosen_prefix = chosen + os.sep
-    for harness, reals in by_harness.items():
-        if any(r == chosen or r.startswith(chosen_prefix) for r in reals):
-            uses_common.add(harness)
+    uses_common = {h for d, by in links.items() if _under(d, chosen) for h in by}
     return _to_manifest_path(root, chosen), uses_common
 
 
@@ -183,17 +176,22 @@ def _to_manifest_path(root: Path, abs_dir: str) -> str:
     return abs_dir
 
 
-def build_init_manifest(root: Path, surfaces: dict[str, HarnessSurface]) -> dict:
+def build_init_manifest(root: Path, surfaces: dict[str, HarnessSurface], home: Path | None = None) -> dict:
     """Build a starter manifest dict (valid for ``sync.build_plan``) for the present harnesses.
 
     Pure: takes the already-resolved ``surfaces`` (from ``resolve_all``) and returns a dict —
     no filesystem mutation, no extra disk walk beyond reading the symlink metadata the resolver
     already attached to each doc.
+
+    ``home`` is the ssoty canonical home. When it is in use, each harness is also fed from its
+    private ``home/<harness>/`` dir, so ``sync`` distributes harness-only rules too.
     """
     specs = _spec_by_harness()
-    common_dir, uses_common = infer_common_source(root, surfaces)
+    common_dir, uses_common = infer_common_source(root, surfaces, home)
     inferred = common_dir is not None
     source_dir = common_dir if inferred else PLACEHOLDER_DIR
+
+    home_is_common = home is not None and source_dir == _to_manifest_path(root, os.path.realpath(home / "common"))
 
     harnesses: dict[str, dict] = {}
     for name in sorted(surfaces):
@@ -203,8 +201,15 @@ def build_init_manifest(root: Path, surfaces: dict[str, HarnessSurface]) -> dict
             continue
         dir_source, file_sources = _classify_docs(root, spec, surface)
 
+        own_dir = Path(os.path.realpath(home / name)) if home is not None else None
+        if dir_source is None and own_dir is not None:
+            dir_source = _unused_rule_dir(root, name, own_dir)
+
         if dir_source is not None:
             entry = _dir_entry(name, dir_source, source_dir, inferred, uses_common)
+            if own_dir is not None and (home_is_common or own_dir.is_dir()):
+                own = {"dir": _to_manifest_path(root, str(own_dir)), "pattern": dir_source.pattern}
+                entry["sources"] = [own, *entry.get("sources", [])]  # first source wins in sync
         elif file_sources:
             entry = _file_entry(file_sources[0], source_dir)
         else:  # no classifiable source (shouldn't happen for a present harness); skip
@@ -230,6 +235,16 @@ def build_init_manifest(root: Path, surfaces: dict[str, HarnessSurface]) -> dict
     if not inferred:
         manifest["_comment"] = PLACEHOLDER_COMMENT
     return manifest
+
+
+def _unused_rule_dir(root: Path, harness: str, own_dir: Path) -> Source | None:
+    """The rule dir of a harness that has none yet but has private rules waiting in the home."""
+    source = rule_dir_source(harness)
+    if source is None or not any(own_dir.glob(source.pattern)):
+        return None
+    target = root / source.rel
+    blocked = target.is_symlink() or (target.exists() and not target.is_dir())  # e.g. a legacy .clinerules file
+    return None if blocked else source
 
 
 def _dir_entry(name: str, dir_source: Source, source_dir: str, inferred: bool, uses_common: set[str]) -> dict:

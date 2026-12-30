@@ -240,7 +240,7 @@ ssoty adopt --apply               # consolidate rules into the canonical home (~
 ssoty --home ~/my-rules adopt --apply        # use (and persist) a custom canonical home
 ssoty adopt --apply --no-symlink-originals   # just move/copy; leave originals as real files
 ssoty adopt --canonical-dir my-rules --apply # one-off canonical root override (not persisted)
-ssoty adopt --apply && ssoty init && ssoty sync   # the full lifecycle
+ssoty adopt --apply && ssoty init --apply && ssoty sync --apply   # the full lifecycle
 ```
 
 #### Canonical home (`~/.ssoty/`)
@@ -255,8 +255,8 @@ On a real terminal, `adopt` is now **interactive by default**: a two-pane TUI li
 classified rule on the left and its content preview + a classify chooser on the right. Toggle a
 rule to `common/` (all harnesses) or to a single `<harness>/` — `common` and the per-harness picks
 are mutually exclusive — then press `a` to apply or `q` to quit. The chooser offers **every
-scanned harness as a target, not only the ones a rule already has a copy in**: a codex-only rule
-can be assigned to `claude-code` too (selecting 2+ harnesses consolidates it into one shared
+scanned harness that can load the rule, not only the ones that already have a copy**: a codex-only
+rule can be assigned to `claude-code` too, and `init` + `sync` then link it there (selecting 2+ harnesses consolidates it into one shared
 `common/<name>` copy). **DIVERGENT** rules cannot be set to `common` (no chooser is shown —
 resolve them manually and re-run). The TUI performs **no**
 filesystem mutation of its own: pressing `a` rebuilds the plan from your choices and calls the
@@ -267,9 +267,10 @@ or with `--apply`/`--plan`/`--no-tui`, `adopt` automatically uses the non-intera
 
 `adopt` reuses the **exact content-identity grouping** the auditor's `content_divergence` check
 uses — it buckets each name by `(realpath, normalized content)`, so an already-symlinked SSOT
-collapses to one bucket. Four outcomes per name: **COMMON_CANDIDATE** (identical across ≥2
+collapses to one bucket. Five outcomes per name: **COMMON_CANDIDATE** (identical across ≥2
 harnesses → `common/`), **HARNESS_SPECIFIC** (one harness → `<harness>/`), **ALREADY_SHARED**
-(already one inode → no move), and **DIVERGENT** (same name, *different* content). Divergent rules
+(already one inode → no move), **LINKED_ELSEWHERE** (a copy already links to your own source
+outside the home, such as a dotfiles repo → left in place), and **DIVERGENT** (same name, *different* content). Divergent rules
 are **flagged, never auto-merged**: every variant is backed up, the originals are left in place,
 and a short content fingerprint per variant is printed so you resolve the conflict deliberately —
 `adopt` never writes a single `common/<name>` from a divergent set. Per-harness **entrypoints**
@@ -289,16 +290,16 @@ propagates correctly:
 ```bash
 ssoty add my-new-rule.md                         # no choice -> prints candidate placements, does NOT guess
 ssoty add my-new-rule.md --common --apply        # write into the canonical common/ (syncs to ALL harnesses)
-ssoty add my-new-rule.md --harness codex --apply # write into one harness's own source
+ssoty add my-new-rule.md --harness codex --apply # write into one harness's private canonical source
 ssoty add my-new-rule.md --common --apply && ssoty sync   # then distribute
 ```
 
 `add` reads the canonical `common` dir and per-harness targets from your `ssoty.json` manifest
-(falling back to the `agent-rules/common` placeholder when there is no manifest yet). `--common`
+(with no manifest yet: the canonical home if it exists, else the `agent-rules/common` placeholder). `--common`
 and `--harness` are **mutually exclusive**; with neither, `add` previews the available placements
 and **refuses to guess**. Same safety contract: **preview by default**, `--apply` to write, backup
 first on overwrite, `--force` required to overwrite differing content, idempotent (identical content
-is skipped), and the destination is always validated under the root. It writes exactly **one file**
+is skipped), and the destination is always validated under the root or the canonical home. It writes exactly **one file**
 and prints the next command (`ssoty sync`) — no implicit chaining, you stay in control.
 
 > **Lifecycle:** `adopt` → `init` → `add` → `sync` → `audit`. `adopt` builds the canonical
@@ -340,8 +341,7 @@ only**. See [`SECURITY.md`](SECURITY.md). Never commit ssoty output to a public 
 
 ## Roadmap (phase 2)
 `ssoty sync` auto-dedup, a `copy` method alongside `symlink`, opt-in live "canary"
-runtime probe, LLM semantic
-conflict detection, Gemini support, marketplace packaging.
+runtime probe, LLM semantic conflict detection, marketplace packaging.
 
 ## Background
 The design rationale lives in [`docs/RFC.md`](docs/RFC.md).
