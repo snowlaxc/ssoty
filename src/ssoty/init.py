@@ -218,8 +218,8 @@ def build_init_manifest(root: Path, surfaces: dict[str, HarnessSurface], home: P
 
         if dir_source is not None:
             entry = _dir_entry(name, dir_source, source_dir, inferred, uses_common)
-            # A symlinked rule dir belongs to another source; a private link would land in there.
-            private = not _is_linked_dir(root, dir_source.rel)
+            # A private link must not land in a dir that belongs to, or is read by, someone else.
+            private = not (_is_linked_dir(root, dir_source.rel) or _rule_dir_is_shared(root, name, surfaces))
             if private and own_dir is not None and (home_is_common or own_dir.is_dir()):
                 own = {"dir": _to_manifest_path(root, str(own_dir)), "pattern": dir_source.pattern}
                 entry["sources"] = [own, *entry.get("sources", [])]  # first source wins in sync
@@ -256,6 +256,12 @@ def build_init_manifest(root: Path, surfaces: dict[str, HarnessSurface], home: P
 def _links_into(surfaces: dict[str, HarnessSurface], directory: Path) -> bool:
     real = os.path.realpath(directory)
     return any(_under(os.path.realpath(d.path), real) for s in surfaces.values() for d in s.docs)
+
+
+def _rule_dir_is_shared(root: Path, harness: str, surfaces: dict[str, HarnessSurface]) -> bool:
+    """True if another present harness's rule dir is the same directory on disk."""
+    dirs = {h: os.path.realpath(root / s.rel) for h in surfaces if (s := rule_dir_source(h))}
+    return any(h != harness and d == dirs.get(harness) for h, d in dirs.items())
 
 
 def _is_linked_dir(root: Path, rel: str) -> bool:

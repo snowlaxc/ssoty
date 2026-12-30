@@ -328,3 +328,17 @@ def test_common_rule_added_to_an_unused_home_is_distributed(root: Path, tmp_path
     run("sync", root, "--apply")
     assert names(root / CLAUDE) == {"z.md", "p.md"}
     assert names(root / CODEX) == {"y.md", "p.md"}
+
+
+def test_a_real_rule_dir_that_another_harness_links_to_gets_no_private_rules(root: Path, tmp_path: Path):
+    write(root / CLAUDE / "a.md", "a")
+    (root / CODEX).rmdir()
+    _link(root / CODEX, root / CLAUDE)
+    write(root / ".ssoty" / "claude-code" / "p.md", "p")
+    run("init", root, "--apply")
+    run("sync", root, "--apply")
+    assert names(root / CODEX) == {"a.md"}
+    sources = {"claude-code": {"target": str(CLAUDE), "sources": [{"dir": ".ssoty/claude-code"}]}}
+    write(root / "ssoty.json", json.dumps({"harnesses": sources}))
+    new = write(tmp_path / "q.md", "q")
+    assert main(["add", str(new), str(root), "--harness", "claude-code", "--apply"]) == 2

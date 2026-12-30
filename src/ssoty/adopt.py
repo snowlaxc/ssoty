@@ -733,17 +733,18 @@ def _harness_dir(
     harnesses = manifest.get("harnesses")
     entry = harnesses.get(harness) if isinstance(harnesses, dict) else None
     shared = _dirs_read_by_others(root, harness, surfaces, manifest_explicit, home)
+    source = rule_dir_source(harness)
+    # Checked first: wherever the rule is written, sync links it into this dir.
+    if source is not None and os.path.realpath(root / source.rel) in shared:
+        raise AddError(f"another harness also reads {harness}'s rule dir; use --common instead")
     own = [d for d in _source_dirs(entry, base) if os.path.realpath(d) not in shared]
     if own:
         return own[0], f"next: ssoty sync   (preview) then --apply  — links the new rule into {harness}"
 
-    source = rule_dir_source(harness)
     target = entry.get("target") if isinstance(entry, dict) else None
     if source is not None:
         rule_dir = _expand(root, source.rel)
         if _is_linked_dir(root, source.rel) or (isinstance(target, str) and _expand(base, target) == rule_dir):
-            if os.path.realpath(rule_dir) in shared:
-                raise AddError(f"another harness also reads {harness}'s rule dir; use --common instead")
             return rule_dir, f"the rule now lives directly in {harness}'s rule dir; no sync needed"
     canonical = home if home is not None else _default_canonical(root, home)
     if manifest:
