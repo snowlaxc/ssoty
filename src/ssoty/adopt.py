@@ -47,9 +47,9 @@ from pathlib import Path
 
 from ssoty.config import default_home
 from ssoty.fix import _backup_node, ensure_backup_dir
-from ssoty.init import PLACEHOLDER_DIR
+from ssoty.init import PLACEHOLDER_DIR, _is_linked_dir
 from ssoty.models import ENTRYPOINTS, HarnessSurface, RuleDoc, normalize_content
-from ssoty.resolver import DEFAULT_SPECS, accepts_rule, harnesses_sharing_rule_dir, rule_dir_source
+from ssoty.resolver import DEFAULT_SPECS, accepts_rule, rule_dir_source
 from ssoty.sync import (
     ManifestError,
     _expand,
@@ -694,24 +694,57 @@ def _common_dir(root: Path, manifest_explicit: str | None, home: Path | None) ->
     return dirs[0] if dirs else _default_canonical(root, home) / "common"
 
 
-def _harness_dir(root: Path, harness: str, manifest_explicit: str | None, home: Path | None) -> tuple[Path, str]:
+def _dirs_read_by_others(
+    root: Path, harness: str, surfaces: dict[str, HarnessSurface], manifest_explicit: str | None, home: Path | None
+) -> set[str]:
+    """Real paths of every dir a harness other than ``harness`` gets rules from.
+
+    A rule private to ``harness`` must not be written to any of them.
+    """
+    manifest, base = _optional_manifest(root, manifest_explicit)
+    harnesses = manifest.get("harnesses")
+    entries = [e for h, e in harnesses.items() if h != harness] if isinstance(harnesses, dict) else []
+    dirs = {_common_dir(root, manifest_explicit, home)}
+    dirs.update(d for e in [manifest.get("common"), *entries] for d in _source_dirs(e, base))
+    for name, surface in surfaces.items():
+        if name != harness:
+            source = rule_dir_source(name)
+            if source is not None:
+                dirs.add(root / source.rel)
+            dirs.update(Path(os.path.realpath(d.path)).parent for d in surface.docs if d.name not in ENTRYPOINTS)
+    return {os.path.realpath(d) for d in dirs}
+
+
+def _harness_dir(
+    root: Path,
+    harness: str,
+    surfaces: dict[str, HarnessSurface],
+    manifest_explicit: str | None,
+    home: Path | None,
+) -> tuple[Path, str]:
     """Where a rule private to ``harness`` belongs, and the follow-up step to print.
 
     Preference: a manifest source no other harness reads, then the harness's target rule dir
-    (a manifest with no private source), then ``<home>/<harness>``, which ``init`` picks up.
+    (a manifest with no private source, or a rule dir that is itself a symlink), then
+    ``<home>/<harness>``, which ``init`` picks up. Raises :class:`AddError` if another harness
+    reads the chosen dir.
     """
     manifest, base = _optional_manifest(root, manifest_explicit)
     harnesses = manifest.get("harnesses")
     entry = harnesses.get(harness) if isinstance(harnesses, dict) else None
-    others = [e for h, e in harnesses.items() if h != harness] if isinstance(harnesses, dict) else []
-    shared = {os.path.realpath(d) for e in [manifest.get("common"), *others] for d in _source_dirs(e, base)}
+    shared = _dirs_read_by_others(root, harness, surfaces, manifest_explicit, home)
     own = [d for d in _source_dirs(entry, base) if os.path.realpath(d) not in shared]
     if own:
         return own[0], f"next: ssoty sync   (preview) then --apply  — links the new rule into {harness}"
-    target = entry.get("target") if isinstance(entry, dict) else None
+
     source = rule_dir_source(harness)
-    if isinstance(target, str) and source is not None and _expand(base, target) == _expand(root, source.rel):
-        return _expand(base, target), f"the rule now lives directly in {harness}'s rule dir; no sync needed"
+    target = entry.get("target") if isinstance(entry, dict) else None
+    if source is not None:
+        rule_dir = _expand(root, source.rel)
+        if _is_linked_dir(root, source.rel) or (isinstance(target, str) and _expand(base, target) == rule_dir):
+            if os.path.realpath(rule_dir) in shared:
+                raise AddError(f"another harness also reads {harness}'s rule dir; use --common instead")
+            return rule_dir, f"the rule now lives directly in {harness}'s rule dir; no sync needed"
     canonical = home if home is not None else _default_canonical(root, home)
     if manifest:
         step = f"next: add this dir as a source of {harness} in the manifest, then ssoty sync --apply"
@@ -737,8 +770,11 @@ def add_choices(
     for harness in sorted(surfaces):
         if rule_dir_source(harness) is None:
             continue  # reads fixed files only; there is no dir to place a rule in
-        target = _display(_harness_dir(root, harness, manifest_explicit, home)[0], root)
-        lines.append(f"  --harness {harness:<14}-> {target}/")
+        try:
+            target = _display(_harness_dir(root, harness, surfaces, manifest_explicit, home)[0], root) + "/"
+        except AddError as exc:
+            target = f"unavailable: {exc}"
+        lines.append(f"  --harness {harness:<14}-> {target}")
     lines.append("")
     lines.append("re-run with one of the above, then: ssoty sync")
     return "\n".join(lines)
@@ -773,10 +809,7 @@ def build_add_plan(
         if harness is None:
             raise AddError("internal: --harness placement requires a harness name")
         _require_can_load(harness, name, surfaces)
-        sharing = harnesses_sharing_rule_dir(root_abs, harness, surfaces)
-        if sharing:
-            raise AddError(f"{harness} shares its rule dir with {', '.join(sharing)}; use --common instead")
-        dest_dir, next_step = _harness_dir(root_abs, harness, manifest_explicit, home)
+        dest_dir, next_step = _harness_dir(root_abs, harness, surfaces, manifest_explicit, home)
         resolved_harness = harness
     else:  # pragma: no cover - argparse constrains this
         raise AddError(f"invalid placement: {placement}")

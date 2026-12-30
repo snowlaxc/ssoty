@@ -40,12 +40,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/); versioning: [SemVer](ht
 ### Fixed
 - **`ssoty init` could pick one harness's private rules as the common source** when they
   outnumbered the shared ones; `sync` then linked them into every harness. A dir is now common only
-  if two or more harnesses link into it and none of them lacks a rule another one links from it;
+  if two or more harnesses link into it and it holds no rule that some harness has and they lack;
   otherwise init writes the placeholder. A harness that does not use the inferred dir is not fed
   from it.
 - **`adopt` and `sync` could replace a rule with a symlink to itself** when a rules dir, or a rule
   in another harness, was a symlink to the same file. The content then survived only in the backup.
-- `ssoty init` ignored the canonical home when no rule was shared yet.
+- `ssoty init` ignored the canonical home when no rule was shared yet, and could replace a harness's
+  own entrypoint file (`AGENTS.md` ...) with a link to another harness's source.
 - Promoting a harness-private rule to `common/` left the old private copy to go stale; it is now a
   link to the common one. Re-running `adopt` no longer demotes a common rule only one harness uses.
 - `adopt` crashed, leaving a broken link, when the canonical copy was itself a symlink.

@@ -32,7 +32,7 @@ import os
 from pathlib import Path
 
 from ssoty.models import ENTRYPOINTS, HarnessSurface
-from ssoty.resolver import DEFAULT_SPECS, HarnessSpec, Source, harnesses_sharing_rule_dir, rule_dir_source
+from ssoty.resolver import DEFAULT_SPECS, HarnessSpec, Source, accepts_rule, rule_dir_source
 
 # Placeholder canonical source used when no symlink lets us infer the real one. Kept in
 # sync with examples/ssoty.json so the scaffold reads familiarly. build_plan ignores the
@@ -97,13 +97,17 @@ def _loads_rules(surface: HarnessSurface) -> bool:
     return any(doc.name not in ENTRYPOINTS for doc in surface.docs)
 
 
+def _has_files(directory: Path) -> bool:
+    return directory.is_dir() and any(p.is_file() for p in directory.iterdir())
+
+
 def _shared_dir(links: dict[str, dict[str, set[str]]], surfaces: dict[str, HarnessSurface]) -> str | None:
     """The one linked dir that is clearly shared, or None.
 
     ``links`` maps a linked dir to ``{harness: names linked from it}``. A dir only one harness
     links into may hold that harness's private rules, so it counts only when no other harness
-    loads rules at all. A shared dir is also rejected when it holds a rule that one of its
-    harnesses links and another lacks: distributing it would leak that rule.
+    loads rules at all. A shared dir is also rejected when it holds a rule that some harness has
+    and one of its users lacks: distributing it would leak that rule. A rule nobody has yet is new.
     """
     alone = sum(_loads_rules(s) for s in surfaces.values()) == 1
     scores = {d: (len(by), sum(map(len, by.values()))) for d, by in links.items() if alone or len(by) >= 2}
@@ -113,9 +117,10 @@ def _shared_dir(links: dict[str, dict[str, set[str]]], surfaces: dict[str, Harne
     best = [d for d, score in scores.items() if score == top]
     if len(best) != 1:
         return None
-    by = links[best[0]]
-    linked = set().union(*by.values())
-    return best[0] if all(linked <= surfaces[h].names for h in by) else None
+    held = {p.name for p in Path(best[0]).iterdir()} - ENTRYPOINTS
+    in_use = held & set().union(*(s.names for s in surfaces.values()))
+    leaks = any(accepts_rule(h, n) and n not in surfaces[h].names for h in links[best[0]] for n in in_use)
+    return None if leaks else best[0]
 
 
 def infer_common_source(
@@ -142,9 +147,13 @@ def infer_common_source(
     if home is not None:
         home_real = os.path.realpath(home)
         votes = [_under(d, home_real) for d, by in links.items() for names in by.values() for _ in names]
-        in_home = _under(chosen, home_real) if chosen else sum(votes) * 2 > len(votes)
+        home_common = os.path.join(home_real, "common")
+        if chosen:
+            in_home = _under(chosen, home_real)
+        else:
+            in_home = sum(votes) * 2 > len(votes) if votes else _has_files(Path(home_common))
         if in_home:
-            return _to_manifest_path(root, os.path.join(home_real, "common")), set(surfaces)
+            return _to_manifest_path(root, home_common), set(surfaces)
     if chosen is None:
         return None, set()
 
@@ -190,6 +199,8 @@ def build_init_manifest(root: Path, surfaces: dict[str, HarnessSurface], home: P
     common_dir, uses_common = infer_common_source(root, surfaces, home)
     inferred = common_dir is not None
     source_dir = common_dir if inferred else PLACEHOLDER_DIR
+    if not inferred and not _links_into(surfaces, root / PLACEHOLDER_DIR):
+        uses_common = set(surfaces)  # else: the dir is in use, and init could not tell by whom
 
     home_is_common = home is not None and source_dir == _to_manifest_path(root, os.path.realpath(home / "common"))
 
@@ -207,12 +218,16 @@ def build_init_manifest(root: Path, surfaces: dict[str, HarnessSurface], home: P
 
         if dir_source is not None:
             entry = _dir_entry(name, dir_source, source_dir, inferred, uses_common)
-            private = not harnesses_sharing_rule_dir(root, name, surfaces)
+            # A symlinked rule dir belongs to another source; a private link would land in there.
+            private = not _is_linked_dir(root, dir_source.rel)
             if private and own_dir is not None and (home_is_common or own_dir.is_dir()):
                 own = {"dir": _to_manifest_path(root, str(own_dir)), "pattern": dir_source.pattern}
                 entry["sources"] = [own, *entry.get("sources", [])]  # first source wins in sync
         elif file_sources:
             entry = _file_entry(file_sources[0], source_dir)
+            canonical = os.path.join(root, os.path.expanduser(entry["sources"][0]["file"]))
+            if os.path.realpath(root / file_sources[0].rel) != os.path.realpath(canonical):
+                entry["sources"] = []  # the harness's own file, not a link to the source
         else:  # no classifiable source (shouldn't happen for a present harness); skip
             continue
         harnesses[name] = entry
@@ -238,6 +253,16 @@ def build_init_manifest(root: Path, surfaces: dict[str, HarnessSurface], home: P
     return manifest
 
 
+def _links_into(surfaces: dict[str, HarnessSurface], directory: Path) -> bool:
+    real = os.path.realpath(directory)
+    return any(_under(os.path.realpath(d.path), real) for s in surfaces.values() for d in s.docs)
+
+
+def _is_linked_dir(root: Path, rel: str) -> bool:
+    """True if ``root/rel`` is reached through a symlink below ``root``."""
+    return os.path.realpath(root / rel) != os.path.join(os.path.realpath(root), rel)
+
+
 def _unused_rule_dir(root: Path, harness: str, own_dir: Path) -> Source | None:
     """The rule dir of a harness that has none yet but has private rules waiting in the home."""
     source = rule_dir_source(harness)
@@ -257,7 +282,7 @@ def _dir_entry(name: str, dir_source: Source, source_dir: str, inferred: bool, u
     """
     pattern = dir_source.pattern
     target = dir_source.rel
-    if inferred and name not in uses_common:
+    if name not in uses_common:
         return {"target": target, "sources": []}  # it does not use this source; opt in by hand
     if inferred and pattern == PLACEHOLDER_PATTERN:
         return {"target": target, "common": True}

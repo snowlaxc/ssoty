@@ -82,7 +82,7 @@ def test_no_private_source_when_two_harnesses_share_one_rule_dir(root: Path, tmp
         _link(root / target, root / "dot")
     new = write(tmp_path / "p.md", "p")
     assert main(["add", str(new), str(root), "--harness", "claude-code", "--apply"]) == 2
-    assert "codex" in capsys.readouterr().err
+    assert "another harness" in capsys.readouterr().err
     write(root / ".ssoty" / "claude-code" / "p.md", "p")
     run("init", root, "--apply")
     run("sync", root, "--apply")
@@ -234,3 +234,97 @@ def test_adopt_refuses_a_home_subdir_that_links_outside(root: Path, tmp_path: Pa
     assert main(["adopt", str(root), "--apply"]) == 2
     assert not list(outside.iterdir())
     assert not (root / CLAUDE / "a.md").is_symlink()
+
+
+# --- second review: narrower leaks ---
+
+
+def test_the_placeholder_does_not_feed_a_dir_that_init_declined_to_infer(root: Path):
+    _link(root / CLAUDE / "priv.md", write(root / "agent-rules" / "common" / "priv.md", "p"))
+    write(root / CODEX / "y.md", "y")
+    _chain(root)
+    assert names(root / CODEX) == {"y.md"}
+
+
+def test_a_shared_dir_holding_a_rule_only_one_harness_has_is_not_common(root: Path):
+    src = write(root / "dot" / "a.md", "a")
+    write(root / "dot" / "b.md", "dot b")
+    for target in (CLAUDE, CODEX):
+        _link(root / target / "a.md", src)
+    write(root / CLAUDE / "b.md", "claude b")
+    _chain(root)
+    assert names(root / CODEX) == {"a.md"}
+
+
+def test_a_shared_dir_with_a_new_unused_rule_is_still_common(root: Path):
+    src = write(root / "dot" / "a.md", "a")
+    write(root / "dot" / "new.md", "new")
+    for target in (CLAUDE, CODEX):
+        _link(root / target / "a.md", src)
+    _chain(root)
+    assert names(root / CODEX) == {"a.md", "new.md"}
+
+
+def test_a_shared_dir_with_rules_for_different_file_types_is_common(root: Path):
+    for name, targets in {"a.md": (CLAUDE, CODEX), "m.mdc": (Path(".cursor/rules"),)}.items():
+        src = write(root / "dot" / name, name)
+        for target in targets:
+            (root / target).mkdir(parents=True, exist_ok=True)
+            _link(root / target / name, src)
+    run("init", root, "--apply")
+    assert manifest(root)["common"]["sources"][0]["dir"] == "dot"
+
+
+@pytest.mark.parametrize("source", [".ssoty/common", "src/common"])
+@pytest.mark.parametrize("init_first", [True, False])
+def test_add_harness_refuses_when_its_rule_dir_is_read_by_another(
+    root: Path, tmp_path: Path, source: str, init_first: bool
+):
+    src = write(root / source / "a.md", "a")
+    (root / CLAUDE).rmdir()
+    _link(root / CLAUDE, src.parent)
+    _link(root / CODEX / "a.md", src)
+    if init_first:
+        run("init", root, "--apply")
+    new = write(tmp_path / "p.md", "p")
+    assert main(["add", str(new), str(root), "--harness", "claude-code", "--apply"]) == 2
+    assert names(src.parent) == {"a.md"}
+
+
+def test_add_harness_refuses_a_rule_dir_that_is_another_harness_source(root: Path, tmp_path: Path):
+    write(root / CLAUDE / "a.md", "a")
+    harnesses = {
+        "claude-code": {"target": str(CLAUDE)},
+        "codex": {"target": str(CODEX), "sources": [{"dir": str(CLAUDE)}]},
+    }
+    write(root / "ssoty.json", json.dumps({"harnesses": harnesses}))
+    new = write(tmp_path / "p.md", "p")
+    assert main(["add", str(new), str(root), "--harness", "claude-code", "--apply"]) == 2
+
+
+def test_add_harness_writes_into_a_private_symlinked_rule_dir(root: Path, tmp_path: Path):
+    write(root / "dotfiles" / "claude" / "a.md", "a")
+    (root / CLAUDE).rmdir()
+    _link(root / CLAUDE, root / "dotfiles" / "claude")
+    write(root / CODEX / "y.md", "y")
+    run("add", write(tmp_path / "p.md", "p"), root, "--harness", "claude-code", "--apply")
+    assert (root / "dotfiles" / "claude" / "p.md").is_file()
+
+
+def test_init_never_replaces_a_real_entrypoint(root: Path):
+    _link(root / CLAUDE / "a.md", write(root / "dot" / "a.md", "a"))
+    write(root / "dot" / "AGENTS.md", "other")
+    agents = write(root / ".codex" / "AGENTS.md", "mine")
+    _chain(root)
+    assert not agents.is_symlink()
+
+
+def test_common_rule_added_to_an_unused_home_is_distributed(root: Path, tmp_path: Path):
+    write(root / CLAUDE / "z.md", "z")
+    write(root / CODEX / "y.md", "y")
+    (root / ".ssoty").mkdir()
+    run("add", write(tmp_path / "p.md", "p"), root, "--common", "--apply")
+    run("init", root, "--apply")
+    run("sync", root, "--apply")
+    assert names(root / CLAUDE) == {"z.md", "p.md"}
+    assert names(root / CODEX) == {"y.md", "p.md"}
