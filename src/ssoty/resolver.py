@@ -125,6 +125,17 @@ def accepts_rule(harness: str, name: str) -> bool:
     return source is not None and fnmatchcase(name, source.pattern)
 
 
+def harnesses_sharing_rule_dir(root: Path, harness: str, surfaces: dict[str, HarnessSurface]) -> list[str]:
+    """Other present harnesses whose rule dir is the same directory on disk (symlinked together)."""
+
+    def real(name: str) -> str | None:
+        source = rule_dir_source(name)
+        return os.path.realpath(root / source.rel) if source else None
+
+    mine = real(harness)
+    return [h for h in sorted(surfaces) if h != harness and mine is not None and real(h) == mine]
+
+
 def _read(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="replace")

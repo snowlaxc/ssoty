@@ -19,6 +19,7 @@ For fixtures, pass the fixture dir, e.g. ``ssoty audit examples/messy-setup``.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -83,6 +84,11 @@ from ssoty.sync import (
 
 def _resolve_root(path: str | None) -> Path:
     return Path(path).expanduser() if path else Path.home()
+
+
+def _resolve_target_root(path: str | None) -> Path:
+    """Absolute root for commands that write: manifests and the home hold absolute paths."""
+    return Path(os.path.abspath(_resolve_root(path)))
 
 
 def build(root: Path) -> tuple[AuditResult, dict[str, HarnessTax]]:
@@ -178,10 +184,10 @@ def cmd_fix(args: argparse.Namespace) -> int:
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
-    root = _resolve_root(args.path)
+    root = _resolve_target_root(args.path)
     redactor = _redactor(args.redact)
     try:
-        mpath = manifest_path(root, args.manifest)
+        mpath = Path(os.path.abspath(manifest_path(root, args.manifest)))
         manifest = load_manifest(mpath)
         # CLI --method overrides any in-manifest "method"; default is symlink.
         method = args.method or manifest.get("method", "symlink")
@@ -206,7 +212,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    root = _resolve_root(args.path)
+    root = _resolve_target_root(args.path)
     redactor = _redactor(args.redact)
     surfaces = resolve_all(root)
     if not surfaces:
@@ -237,6 +243,9 @@ def cmd_init(args: argparse.Namespace) -> int:
         print(redactor(text))
         return 0
 
+    if mpath.is_file() and mpath.read_text(encoding="utf-8", errors="replace") == text:
+        print(redactor(f"ssoty init: unchanged: {mpath}"))
+        return 0
     if mpath.exists() and not args.force:
         # Refuse to overwrite silently (same exit code as a sync ManifestError refusal).
         print(
@@ -251,7 +260,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_adopt(args: argparse.Namespace) -> int:
-    root = _resolve_root(args.path)
+    root = _resolve_target_root(args.path)
     redactor = _redactor(args.redact)
     surfaces = resolve_all(root)
     if not surfaces:
@@ -306,7 +315,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
 
 
 def cmd_add(args: argparse.Namespace) -> int:
-    root = _resolve_root(args.path)
+    root = _resolve_target_root(args.path)
     redactor = _redactor(args.redact)
     surfaces = resolve_all(root)
 

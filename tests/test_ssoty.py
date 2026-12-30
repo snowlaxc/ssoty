@@ -2340,8 +2340,8 @@ def test_add_harness_apply_writes_into_that_harness(tmp_path: Path, capsys):
     root, new_rule = _add_home(tmp_path)
     assert main(["add", str(new_rule), str(root), "--harness", "claude-code", "--apply"]) == 0
     capsys.readouterr()
-    # No manifest -> canonical <harness>/ dir under the common parent.
-    assert (root / "agent-rules" / "claude-code" / "new-rule.md").is_file()
+    # No manifest -> the harness's private dir in the canonical home, which init picks up.
+    assert (Path.home() / ".ssoty" / "claude-code" / "new-rule.md").is_file()
 
 
 def test_add_harness_uses_manifest_target_when_present(tmp_path: Path, capsys):

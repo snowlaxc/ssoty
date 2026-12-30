@@ -286,17 +286,12 @@ def _require_realpath_under_root(path: Path, root: Path, harness: str) -> None:
 
 
 def _same_link(dst: Path, intended: Path) -> bool:
-    """True if ``dst`` is a symlink already resolving to the intended source.
+    """True if ``dst`` already is, or resolves to, the intended source.
 
-    Compares both the literal readlink string and the canonicalized realpath, so an
-    equivalent relative link is recognized as unchanged and not needlessly relinked.
+    Comparing real paths recognizes an equivalent relative link. It also covers a ``dst`` that
+    is a real file reached through a symlinked dir: linking that to itself would destroy it.
     """
-    if not dst.is_symlink():
-        return False
-    current = os.readlink(dst)
-    if current == str(intended):
-        return True
-    return os.path.realpath(dst) == os.path.realpath(intended)
+    return os.path.lexists(dst) and os.path.realpath(dst) == os.path.realpath(intended)
 
 
 def classify(link: PlannedLink) -> str:

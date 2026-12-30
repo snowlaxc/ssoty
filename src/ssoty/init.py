@@ -29,11 +29,10 @@ from __future__ import annotations
 
 import json
 import os
-from collections import Counter
 from pathlib import Path
 
 from ssoty.models import ENTRYPOINTS, HarnessSurface
-from ssoty.resolver import DEFAULT_SPECS, HarnessSpec, Source, rule_dir_source
+from ssoty.resolver import DEFAULT_SPECS, HarnessSpec, Source, harnesses_sharing_rule_dir, rule_dir_source
 
 # Placeholder canonical source used when no symlink lets us infer the real one. Kept in
 # sync with examples/ssoty.json so the scaffold reads familiarly. build_plan ignores the
@@ -94,34 +93,29 @@ def _under(path: str, parent: str) -> bool:
     return path == parent or path.startswith(parent.rstrip(os.sep) + os.sep)
 
 
-def _unique_best(scores: dict[str, tuple[int, int]]) -> str | None:
-    """The single highest-scoring key, or None when empty or tied (never guess)."""
+def _loads_rules(surface: HarnessSurface) -> bool:
+    return any(doc.name not in ENTRYPOINTS for doc in surface.docs)
+
+
+def _shared_dir(links: dict[str, dict[str, set[str]]], surfaces: dict[str, HarnessSurface]) -> str | None:
+    """The one linked dir that is clearly shared, or None.
+
+    ``links`` maps a linked dir to ``{harness: names linked from it}``. A dir only one harness
+    links into may hold that harness's private rules, so it counts only when no other harness
+    loads rules at all. A shared dir is also rejected when it holds a rule that one of its
+    harnesses links and another lacks: distributing it would leak that rule.
+    """
+    alone = sum(_loads_rules(s) for s in surfaces.values()) == 1
+    scores = {d: (len(by), sum(map(len, by.values()))) for d, by in links.items() if alone or len(by) >= 2}
     if not scores:
         return None
     top = max(scores.values())
-    leaders = [key for key, score in scores.items() if score == top]
-    return leaders[0] if len(leaders) == 1 else None
-
-
-def _pick_common_dir(links: dict[str, Counter[str]], home: str | None) -> str | None:
-    """Choose the common dir from ``{linked dir: Counter(harness -> links)}``, or None if unclear.
-
-    A dir linked from two or more harnesses is what "common" means, so it always beats a dir
-    only one harness links into, however many private rules that one holds. With a single
-    linking harness the majority dir wins. The ssoty ``home`` has a fixed layout, so evidence
-    pointing anywhere inside it resolves to ``home/common``.
-    """
-    scores = {d: (len(by), sum(by.values())) for d, by in links.items()}
-    shared = {d: score for d, score in scores.items() if score[0] >= 2}
-    one_harness = len({h for by in links.values() for h in by}) == 1
-    best = _unique_best(shared or (scores if one_harness else {}))
-    if home is None:
-        return best
-    if best is None:
-        total = sum(n for _, n in scores.values())
-        in_home = sum(n for d, (_, n) in scores.items() if _under(d, home))
-        return os.path.join(home, "common") if in_home * 2 > total else None
-    return os.path.join(home, "common") if _under(best, home) else best
+    best = [d for d, score in scores.items() if score == top]
+    if len(best) != 1:
+        return None
+    by = links[best[0]]
+    linked = set().union(*by.values())
+    return best[0] if all(linked <= surfaces[h].names for h in by) else None
 
 
 def infer_common_source(
@@ -131,29 +125,35 @@ def infer_common_source(
 
     Returns ``(manifest_dir_string_or_None, harnesses_fed_by_it)``; None means "not clear, emit
     the PLACEHOLDER manifest". Only live symlinked rule docs count: broken links cannot anchor a
-    source, and entrypoints (``CLAUDE.md`` ...) are per-harness by design. See
-    :func:`_pick_common_dir` for the choice. A dir that is, or is not below, the root / ``$HOME``
-    floor is rejected as too broad, unless it is the trusted ssoty ``home``.
+    source, and entrypoints (``CLAUDE.md`` ...) are per-harness by design.
+
+    The ssoty ``home`` keeps shared rules in ``common/`` only, so any evidence pointing into it
+    (or, failing a clear answer, most of the evidence) means ``home/common``. Any other dir must
+    pass :func:`_shared_dir`, lie below the root or ``$HOME``, and not be a harness's rule dir.
     """
-    links: dict[str, Counter[str]] = {}
+    links: dict[str, dict[str, set[str]]] = {}
     for harness, surface in surfaces.items():
         for doc in surface.docs:
             if doc.is_symlink and not doc.broken and doc.name not in ENTRYPOINTS:
                 parent = os.path.dirname(os.path.realpath(doc.path))
-                links.setdefault(parent, Counter())[harness] += 1
+                links.setdefault(parent, {}).setdefault(harness, set()).add(doc.name)
 
-    home_real = os.path.realpath(home) if home is not None else None
-    chosen = _pick_common_dir(links, home_real)
+    chosen = _shared_dir(links, surfaces)
+    if home is not None:
+        home_real = os.path.realpath(home)
+        votes = [_under(d, home_real) for d, by in links.items() for names in by.values() for _ in names]
+        in_home = _under(chosen, home_real) if chosen else sum(votes) * 2 > len(votes)
+        if in_home:
+            return _to_manifest_path(root, os.path.join(home_real, "common")), set(surfaces)
     if chosen is None:
         return None, set()
-    if home_real is not None and _under(chosen, home_real):
-        return _to_manifest_path(root, chosen), set(surfaces)
 
     floors = (os.path.realpath(os.path.expanduser("~")), os.path.realpath(root))
     if chosen in floors or not any(_under(chosen, floor) for floor in floors):
         return None, set()
-    uses_common = {h for d, by in links.items() if _under(d, chosen) for h in by}
-    return _to_manifest_path(root, chosen), uses_common
+    if any(chosen == os.path.realpath(root / s.rel) for h in surfaces if (s := rule_dir_source(h))):
+        return None, set()
+    return _to_manifest_path(root, chosen), set(links[chosen])
 
 
 def _to_manifest_path(root: Path, abs_dir: str) -> str:
@@ -207,7 +207,8 @@ def build_init_manifest(root: Path, surfaces: dict[str, HarnessSurface], home: P
 
         if dir_source is not None:
             entry = _dir_entry(name, dir_source, source_dir, inferred, uses_common)
-            if own_dir is not None and (home_is_common or own_dir.is_dir()):
+            private = not harnesses_sharing_rule_dir(root, name, surfaces)
+            if private and own_dir is not None and (home_is_common or own_dir.is_dir()):
                 own = {"dir": _to_manifest_path(root, str(own_dir)), "pattern": dir_source.pattern}
                 entry["sources"] = [own, *entry.get("sources", [])]  # first source wins in sync
         elif file_sources:
@@ -256,10 +257,11 @@ def _dir_entry(name: str, dir_source: Source, source_dir: str, inferred: bool, u
     """
     pattern = dir_source.pattern
     target = dir_source.rel
-    if inferred and name in uses_common and pattern == PLACEHOLDER_PATTERN:
+    if inferred and name not in uses_common:
+        return {"target": target, "sources": []}  # it does not use this source; opt in by hand
+    if inferred and pattern == PLACEHOLDER_PATTERN:
         return {"target": target, "common": True}
-    # Either no inferred common link for this harness, or a non-default pattern (cursor .mdc):
-    # emit an explicit source carrying the right pattern.
+    # A placeholder source, or a non-default pattern (cursor .mdc): spell the source out.
     return {"target": target, "sources": [{"dir": source_dir, "pattern": pattern}]}
 
 

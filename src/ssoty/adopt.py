@@ -44,10 +44,11 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from ssoty.config import default_home
 from ssoty.fix import _backup_node, ensure_backup_dir
 from ssoty.init import PLACEHOLDER_DIR
 from ssoty.models import ENTRYPOINTS, HarnessSurface, RuleDoc, normalize_content
-from ssoty.resolver import DEFAULT_SPECS, accepts_rule, rule_dir_source
+from ssoty.resolver import DEFAULT_SPECS, accepts_rule, harnesses_sharing_rule_dir, rule_dir_source
 from ssoty.sync import (
     ManifestError,
     _expand,
@@ -138,7 +139,7 @@ class AdoptResult:
 
 def _fingerprint(text: str) -> str:
     """Short deterministic digest of normalized content (stdlib hashlib, no new dep)."""
-    digest = hashlib.sha256(normalize_content(text).encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(normalize_content(text).encode("utf-8", "surrogateescape")).hexdigest()
     return digest[:12]
 
 
@@ -153,7 +154,7 @@ def _make_variant(harness: str, doc: RuleDoc) -> Variant:
     return Variant(
         harness=harness,
         path=doc.path,
-        fingerprint=_fingerprint(doc.text),
+        fingerprint=_fingerprint(_read(doc.path)),
         first_line=_first_line(doc.text),
     )
 
@@ -191,13 +192,16 @@ def _classify_name(name: str, entries: list[tuple[str, RuleDoc]], root: Path, ca
     for _h, doc in live:
         realpath = os.path.realpath(str(doc.path))
         realpaths.add(realpath)
-        key = (realpath, normalize_content(doc.text))
+        key = (realpath, normalize_content(_read(doc.path)))
         buckets.setdefault(key, doc)
     distinct_norms = {norm for _rp, norm in buckets}
 
     linked_elsewhere = any(_linked_elsewhere(doc, root, canonical_dir) for _h, doc in live)
 
     if len(harnesses) < 2:
+        if all(Path(rp).is_relative_to(os.path.realpath(canonical_dir / "common")) for rp in realpaths):
+            # Already placed in common/, just not used by another harness yet.
+            return ProposedRule(name=name, kind=ALREADY_SHARED, canonical_rel="", variants=variants)
         if linked_elsewhere:
             return ProposedRule(name=name, kind=LINKED_ELSEWHERE, canonical_rel="", variants=variants)
         # Exactly one harness -> harness-private.
@@ -373,8 +377,9 @@ def _dest_path(plan: AdoptPlan, rule: ProposedRule) -> Path:
 
 
 def _read(path: Path) -> str:
+    """File text for comparison. Undecodable bytes stay distinct instead of all becoming U+FFFD."""
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
+        return path.read_text(encoding="utf-8", errors="surrogateescape")
     except OSError:
         return ""
 
@@ -445,27 +450,28 @@ def _apply_move(plan: AdoptPlan, rule: ProposedRule, backups: _Backups) -> Adopt
     incoming = _read(rule.source_path)
 
     # Idempotence: dest exists with identical normalized content?
-    dest_same = (
+    dest_same = _same_link(dest, rule.source_path) or (
         dest.exists() and not dest.is_symlink() and normalize_content(_read(dest)) == normalize_content(incoming)
     )
 
     if not dest_same:
-        if dest.exists() or dest.is_symlink():
-            backups.backup(dest)
-            if dest.is_dir() and not dest.is_symlink():
-                shutil.rmtree(dest)
-            else:
-                dest.unlink()
         # Back up the source content before moving it (its bytes are relocating).
         backups.backup(rule.source_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
         # COPY the representative into canonical (we may need each original location for the
-        # symlink step; a move would remove one of them). Originals are replaced below.
-        shutil.copy2(rule.source_path, dest)
+        # symlink step; a move would remove one of them). Originals are replaced below. Copy
+        # first, swap after: the source may resolve through the old dest.
+        incoming_file = dest.with_name(f".{dest.name}.ssoty-tmp")
+        shutil.copy2(rule.source_path, incoming_file)
+        if dest.exists() or dest.is_symlink():
+            backups.backup(dest)
+            if dest.is_dir() and not dest.is_symlink():
+                shutil.rmtree(dest)
+        os.replace(incoming_file, dest)
 
     linked = 0
     skipped = 0
-    # Private copies this move replaces. Left behind, they would shadow the new one in sync.
+    # Private copies this move replaces. Left as they are, they would shadow the new one in sync.
     retired: list[Path] = []
     if plan.symlink_originals:
         for variant in rule.variants:
@@ -485,8 +491,12 @@ def _apply_move(plan: AdoptPlan, rule: ProposedRule, backups: _Backups) -> Adopt
             os.symlink(str(dest), original)
             linked += 1
         for private in retired:
+            if _same_link(private, dest):
+                continue
+            # Link rather than delete: another root sharing this home may still point here.
             backups.backup(private)
             private.unlink()
+            os.symlink(str(dest), private)
 
     verb = "unchanged" if dest_same and not linked else ("copied" if not dest_same else "relinked")
     note = f"{verb}: {rule.name} -> {plan.canonical_rel}/{rule.canonical_rel}"
@@ -626,7 +636,7 @@ class AddPlan:
 
     root: Path
     rule_name: str
-    source_text: str  # the rule's content (read from the source file)
+    source_path: Path  # the rule file to copy
     dest: Path  # absolute destination, validated under root
     dest_rel: str  # dest rendered relative to root (for display)
     placement: str  # PLACE_COMMON | PLACE_HARNESS
@@ -650,7 +660,7 @@ def _known_harnesses() -> set[str]:
 def _optional_manifest(root: Path, explicit: str | None) -> tuple[dict, Path]:
     """The manifest and the dir its paths are relative to; ``{}`` if missing or invalid, so
     ``add`` works before ``init``."""
-    mpath = manifest_path(root, explicit)
+    mpath = Path(os.path.abspath(manifest_path(root, explicit)))
     try:
         return load_manifest(mpath), mpath.parent
     except ManifestError:
@@ -666,8 +676,9 @@ def _source_dirs(entry: object, base: Path) -> list[Path]:
 
 
 def _default_canonical(root: Path, home: Path | None) -> Path:
-    """Canonical root when no manifest names one: the ssoty home once it exists, else the placeholder."""
-    if home is not None and home.is_dir():
+    """Canonical root for ``common`` when no manifest names one: a home that exists or that the
+    user chose, else the placeholder ``init`` proposes."""
+    if home is not None and (home.is_dir() or home != default_home()):
         return home
     return root / Path(PLACEHOLDER_DIR).parent
 
@@ -681,22 +692,27 @@ def _common_dir(root: Path, manifest_explicit: str | None, home: Path | None) ->
 def _harness_dir(root: Path, harness: str, manifest_explicit: str | None, home: Path | None) -> tuple[Path, str]:
     """Where a rule private to ``harness`` belongs, and the follow-up step to print.
 
-    Preference: the harness's own canonical source in the manifest, then its target rule dir
-    (a manifest with no private source), then ``<canonical>/<harness>``.
+    Preference: a manifest source no other harness reads, then the harness's target rule dir
+    (a manifest with no private source), then ``<home>/<harness>``, which ``init`` picks up.
     """
     manifest, base = _optional_manifest(root, manifest_explicit)
     harnesses = manifest.get("harnesses")
     entry = harnesses.get(harness) if isinstance(harnesses, dict) else None
-    common = _source_dirs(manifest.get("common"), base)
-    own = [d for d in _source_dirs(entry, base) if d not in common]
+    others = [e for h, e in harnesses.items() if h != harness] if isinstance(harnesses, dict) else []
+    shared = {os.path.realpath(d) for e in [manifest.get("common"), *others] for d in _source_dirs(e, base)}
+    own = [d for d in _source_dirs(entry, base) if os.path.realpath(d) not in shared]
     if own:
         return own[0], f"next: ssoty sync   (preview) then --apply  — links the new rule into {harness}"
     target = entry.get("target") if isinstance(entry, dict) else None
     source = rule_dir_source(harness)
     if isinstance(target, str) and source is not None and _expand(base, target) == _expand(root, source.rel):
         return _expand(base, target), f"the rule now lives directly in {harness}'s rule dir; no sync needed"
-    step = "next: ssoty init --apply, then ssoty sync --apply  — links the new rule into " + harness
-    return _default_canonical(root, home) / harness, step
+    canonical = home if home is not None else _default_canonical(root, home)
+    if manifest:
+        step = f"next: add this dir as a source of {harness} in the manifest, then ssoty sync --apply"
+    else:
+        step = f"next: ssoty init --apply, then ssoty sync --apply  — links the new rule into {harness}"
+    return canonical / harness, step
 
 
 def _display(path: Path, root: Path) -> str:
@@ -752,20 +768,28 @@ def build_add_plan(
         if harness is None:
             raise AddError("internal: --harness placement requires a harness name")
         _require_can_load(harness, name, surfaces)
+        sharing = harnesses_sharing_rule_dir(root_abs, harness, surfaces)
+        if sharing:
+            raise AddError(f"{harness} shares its rule dir with {', '.join(sharing)}; use --common instead")
         dest_dir, next_step = _harness_dir(root_abs, harness, manifest_explicit, home)
         resolved_harness = harness
     else:  # pragma: no cover - argparse constrains this
         raise AddError(f"invalid placement: {placement}")
 
     dest = Path(os.path.normpath(str(dest_dir / name)))
-    allowed = home if home is not None and dest.is_relative_to(home) else root_abs
+    # The manifest may name the home by its real path when the home is reached through a symlink.
+    homes = [] if home is None else [home, Path(os.path.realpath(home))]
+    allowed = next((h for h in homes if dest.is_relative_to(h)), root_abs)
     _require_under_root(dest, allowed, "add")
-    _require_realpath_under_root(dest, allowed, "add")
+    if allowed.exists():  # a home not created yet has no symlink inside it to escape through
+        _require_realpath_under_root(dest, allowed, "add")
+    if dest.is_dir():
+        raise AddError(f"destination is a directory: {_display(dest, root_abs)}")
 
     return AddPlan(
         root=root_abs,
         rule_name=name,
-        source_text=_read(rule_path),
+        source_path=rule_path,
         dest=dest,
         dest_rel=_display(dest, root_abs),
         placement=placement,
@@ -795,7 +819,7 @@ def add_needs_force(plan: AddPlan) -> bool:
 
 
 def _add_is_noop(plan: AddPlan) -> bool:
-    return plan.dest.exists() and normalize_content(_read(plan.dest)) == normalize_content(plan.source_text)
+    return plan.dest.exists() and normalize_content(_read(plan.dest)) == normalize_content(_read(plan.source_path))
 
 
 def apply_add_plan(plan: AddPlan, stamp: str | None = None) -> tuple[AddResult, Path | None]:
@@ -807,11 +831,12 @@ def apply_add_plan(plan: AddPlan, stamp: str | None = None) -> tuple[AddResult, 
     dest = plan.dest
     if _add_is_noop(plan):
         return AddResult(plan, False, f"unchanged (identical content): {plan.dest_rel}"), None
+    data = plan.source_path.read_bytes()  # before unlinking: the source may resolve through dest
     if dest.exists() or dest.is_symlink():
         backups.backup(dest)
         dest.unlink()
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(plan.source_text, encoding="utf-8")
+    dest.write_bytes(data)
     return AddResult(plan, True, f"wrote: {plan.dest_rel}"), backups.dir
 
 
