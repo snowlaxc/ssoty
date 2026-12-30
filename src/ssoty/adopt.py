@@ -41,6 +41,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -315,6 +316,9 @@ def build_adopt_plan(
     move. Names are sorted; harness ordering within a name is lexicographic.
     """
     canon_abs, canon_rel = _resolve_canonical_dir(root, canonical_dir)
+    if canon_abs.exists():
+        for subdir in ("common", *sorted(surfaces)):  # a symlinked subdir would redirect writes
+            _require_realpath_under_root(canon_abs / subdir / "rule.md", canon_abs, "adopt")
 
     docs_by_name: dict[str, list[tuple[str, RuleDoc]]] = {}
     for harness in sorted(surfaces):
@@ -461,13 +465,14 @@ def _apply_move(plan: AdoptPlan, rule: ProposedRule, backups: _Backups) -> Adopt
         # COPY the representative into canonical (we may need each original location for the
         # symlink step; a move would remove one of them). Originals are replaced below. Copy
         # first, swap after: the source may resolve through the old dest.
-        incoming_file = dest.with_name(f".{dest.name}.ssoty-tmp")
-        shutil.copy2(rule.source_path, incoming_file)
-        if dest.exists() or dest.is_symlink():
-            backups.backup(dest)
-            if dest.is_dir() and not dest.is_symlink():
-                shutil.rmtree(dest)
-        os.replace(incoming_file, dest)
+        with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".ssoty-") as staging:
+            incoming_file = Path(staging, dest.name)
+            shutil.copy2(rule.source_path, incoming_file)
+            if dest.exists() or dest.is_symlink():
+                backups.backup(dest)
+                if dest.is_dir() and not dest.is_symlink():
+                    shutil.rmtree(dest)
+            os.replace(incoming_file, dest)
 
     linked = 0
     skipped = 0

@@ -211,3 +211,26 @@ def test_add_harness_without_a_manifest_follows_through_to_the_harness(root: Pat
     run("init", root, "--apply")
     run("sync", root, "--apply")
     assert os.path.realpath(root / CLAUDE / "n.md") == str(root / ".ssoty" / "claude-code" / "n.md")
+
+
+# --- writes must not follow planted symlinks ---
+
+
+def test_adopt_staging_file_does_not_follow_a_planted_symlink(root: Path, tmp_path: Path):
+    victim = write(tmp_path / "victim", "keep")
+    write(root / CLAUDE / "a.md", "a")
+    (root / ".ssoty" / "claude-code").mkdir(parents=True)
+    (root / ".ssoty" / "claude-code" / ".a.md.ssoty-tmp").symlink_to(victim)
+    run("adopt", root, "--apply")
+    assert victim.read_text(encoding="utf-8") == "keep"
+
+
+def test_adopt_refuses_a_home_subdir_that_links_outside(root: Path, tmp_path: Path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    write(root / CLAUDE / "a.md", "a")
+    (root / ".ssoty").mkdir()
+    (root / ".ssoty" / "claude-code").symlink_to(outside)
+    assert main(["adopt", str(root), "--apply"]) == 2
+    assert not list(outside.iterdir())
+    assert not (root / CLAUDE / "a.md").is_symlink()
